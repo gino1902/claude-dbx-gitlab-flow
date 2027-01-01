@@ -22,7 +22,6 @@ On the laptop:
 
 - macOS with Chrome, and Python 3.9 or later.
 - `git`, `glab` and `databricks`, signed in.
-- A stored git credential that can read this repo.
 
 ## Installation
 
@@ -110,3 +109,7 @@ python3 -m unittest discover tests
 ```
 
 The tests use real git on temporary repos, with fake `glab`, `databricks` and `open` commands that replay invented answers. They need no GitLab and no Databricks, and run with two invented projects.
+
+## Licence
+
+[MIT](LICENSE)

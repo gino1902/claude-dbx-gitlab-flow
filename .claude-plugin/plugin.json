@@ -2,5 +2,6 @@
   "name": "gitlab-flow",
   "description": "Carries a change from a new branch to its merge in GitLab and its allowed deploy jobs, in repos where Claude Code and Databricks Genie Code work together. You only click Merge.",
   "author": { "name": "gino1902" },
-  "homepage": "https://github.com/gino1902/claude-dbx-gitlab-flow"
+  "homepage": "https://github.com/gino1902/claude-dbx-gitlab-flow",
+  "license": "MIT"
 }
