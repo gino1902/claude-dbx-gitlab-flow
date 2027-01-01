@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""Fixed commands that carry a change from a new branch to its merge and its jobs.
+
+Each subcommand ends with one line: an outcome word, then the facts. Details, such as the output
+of the checks or the end of a job log, come above that line. The script never merges.
+
+Exit code: 0 when the work can go on, 1 when it cannot, 2 for a wrong call (no outcome word).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, urlsplit
+
+SETTINGS = ".claude/gitlab-flow.json"
+POLL = 10             # seconds between two readings of GitLab
+UNREACHABLE = 600     # seconds of errors in a row before giving up
+START_WAIT = 300      # seconds for a job to become startable
+CALL_TIMEOUT = 120    # seconds for one call to git, glab or databricks
+LOG_LINES = 15
+ACTIVE = {"pending", "running", "waiting_for_resource", "waiting_for_callback", "preparing",
+          "scheduled", "canceling"}
+NOT_STARTED = {"created", "manual", "skipped"}
+# Ignored files that git may delete with a worktree.
+DISPOSABLE = {".venv", "__pycache__", ".databricks", ".DS_Store"}
+STOPPED = {"FAIL", "BUSY", "CHECKS_FAILED", "REFUSED", "NEWER", "IN USE"}
+
+
+class Outcome(Exception):
+    """The end of a command: its outcome word and its facts."""
+
+    def __init__(self, word, facts="", details=""):
+        super().__init__(word)
+        self.word, self.facts, self.details = word, facts, details
+
+
+class CallError(Exception):
+    """A tool, GitLab or Databricks did not do what was asked. The text is the cause."""
+
+
+# --- Calls to the tools ---------------------------------------------------------------------------
+
+def plain(text):
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+
+def cause(result):
+    """The error text of a call, on one line."""
+    text = plain(result.stderr.strip() or result.stdout.strip())
+    lines = [line.strip() for line in text.splitlines()]
+    return " ".join(line for line in lines if line and line != "ERROR")[:600] or (
+        "exit code %d with no message" % result.returncode)
+
+
+def call(*args, cwd=None):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", NO_COLOR="1")
+    if args[0] == "git":
+        env["LC_ALL"] = "C"
+    try:
+        return subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, timeout=CALL_TIMEOUT,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        raise CallError("%s is not installed" % args[0])
+    except subprocess.TimeoutExpired:
+        raise CallError("%s did not answer in %d s" % (" ".join(args[:3]), CALL_TIMEOUT))
+
+
+def must(*args, cwd=None):
+    result = call(*args, cwd=cwd)
+    if result.returncode:
+        raise CallError("%s: %s" % (" ".join(args[:3]), cause(result)))
+    return result.stdout
+
+
+def must_json(*args):
+    text = must(*args)
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise CallError("%s: the answer is not JSON" % " ".join(args[:3]))
+
+
+# --- Git ------------------------------------------------------------------------------------------
+
+def top():
+    return must("git", "rev-parse", "--show-toplevel").strip()
+
+
+def worktrees():
+    """The worktrees of the clone, the main one first: {"path", "branch" (None if detached)}."""
+    found = []
+    for field in must("git", "worktree", "list", "--porcelain", "-z").split("\0"):
+        key, _, value = field.partition(" ")
+        if key == "worktree":
+            found.append({"path": value, "branch": None})
+        elif key == "branch":
+            found[-1]["branch"] = value[len("refs/heads/"):]
+    return found
+
+
+def fetch(branch):
+    """Fetches one remote branch and returns its commit."""
+    ref = "refs/remotes/origin/" + branch
+    must("git", "fetch", "--quiet", "origin", "+refs/heads/%s:%s" % (branch, ref))
+    return must("git", "rev-parse", ref + "^{commit}").strip()
+
+
+def remote_head(branch):
+    """The commit of a remote branch, or None when the branch does not exist."""
+    ref = "refs/heads/" + branch
+    for line in must("git", "ls-remote", "origin", ref).splitlines():
+        sha, name = line.split("\t")
+        if name == ref:
+            return sha
+    return None
+
+
+def changed_files(old, new):
+    out = must("git", "diff", "--name-only", "--no-renames", "-z", old, new)
+    return [path for path in out.split("\0") if path]
+
+
+def delete_remote(branch, sha):
+    must("git", "push", "--quiet", "--force-with-lease=refs/heads/%s:%s" % (branch, sha),
+         "origin", ":refs/heads/" + branch)
+
+
+# --- Settings -------------------------------------------------------------------------------------
+
+class Settings:
+    """The project's settings file. A missing or wrong key that a command reads is a CallError."""
+
+    SHAPES = {
+        "target_branch": ("text", lambda v: isinstance(v, str) and v),
+        "branch_pattern": ("text", lambda v: isinstance(v, str) and v),
+        "worktree_root": ("text", lambda v: isinstance(v, str) and v),
+        "databricks_profile": ("text", lambda v: isinstance(v, str) and v),
+        "checks": ("a list of texts", lambda v: Settings.words(v)),
+        "title_check": ("a list of texts", lambda v: Settings.words(v)),
+        "runs": ("lists of job names by bundle",
+                 lambda v: isinstance(v, dict) and all(Settings.words(jobs) for jobs in v.values())),
+    }
+
+    def __init__(self, text, where):
+        self.where = where
+        try:
+            self.values = json.loads(text)
+        except ValueError as error:
+            raise CallError("%s is not valid JSON: %s" % (where, error))
+        if not isinstance(self.values, dict):
+            raise CallError("%s is not a JSON object" % where)
+
+    @staticmethod
+    def words(value):
+        return isinstance(value, list) and value and all(isinstance(v, str) and v for v in value)
+
+    @classmethod
+    def of_work_tree(cls):
+        path = os.path.join(top(), SETTINGS)
+        try:
+            with open(path, encoding="utf-8") as file:
+                return cls(file.read(), SETTINGS)
+        except FileNotFoundError:
+            raise CallError("%s is missing in %s" % (SETTINGS, top()))
+
+    @classmethod
+    def of_commit(cls, sha, label):
+        result = call("git", "show", "%s:%s" % (sha, SETTINGS))
+        if result.returncode:
+            raise CallError("%s is missing in %s" % (SETTINGS, label))
+        return cls(result.stdout, "%s of %s" % (SETTINGS, label))
+
+    def __getitem__(self, key):
+        shape, valid = self.SHAPES[key]
+        if key not in self.values:
+            raise CallError("%s has no key %s" % (self.where, key))
+        if not valid(self.values[key]):
+            raise CallError("%s: %s must be %s" % (self.where, key, shape))
+        return self.values[key]
+
+    def check_name(self, branch):
+        try:
+            matches = re.fullmatch(self["branch_pattern"], branch)
+        except re.error as error:
+            raise CallError("%s: branch_pattern is not a valid pattern: %s" % (self.where, error))
+        if not matches:
+            raise CallError("the name %s does not match branch_pattern %s"
+                            % (branch, self["branch_pattern"]))
+
+
+# --- GitLab ---------------------------------------------------------------------------------------
+
+def view_request(number):
+    return must_json("glab", "mr", "view", number, "-F", "json")
+
+
+def list_requests(branch, *filters):
+    return must_json("glab", "mr", "list", "--source-branch", branch, *filters,
+                     "--per-page", "100", "-F", "json") or []
+
+
+def project(path, *options):
+    return must_json("glab", "api", *options, "projects/:id/" + path)
+
+
+def project_pages(path):
+    """Every item of a paged list, read page by page."""
+    page = 1
+    while True:
+        items = project("%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page))
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
+
+
+def pipeline_jobs(pipeline, retried=False):
+    return list(project_pages("pipelines/%s/jobs%s" % (pipeline, "?include_retried=true" if retried else "")))
+
+
+def job_log(job_id):
+    """The lines of a job log, without colours, timestamps and section marks."""
+    lines = []
+    for line in plain(must("glab", "api", "projects/:id/jobs/%s/trace" % job_id)).splitlines():
+        line = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z \d\d[OE][ +]?", "", line)
+        line = re.sub(r"section_(start|end):\d+:[^\s]*", "", line).rstrip()
+        if line.strip():
+            lines.append(line)
+    return lines
+
+
+def log_end(job_id):
+    try:
+        return "\n".join(job_log(job_id)[-LOG_LINES:])
+    except CallError as error:
+        return "The log could not be read: %s" % error
+
+
+def merge_commit(request):
+    if not request.get("merge_commit_sha"):
+        raise CallError("!%s has no merge commit" % request["iid"])
+    return request["merge_commit_sha"]
+
+
+# --- Databricks -----------------------------------------------------------------------------------
+
+def same_repo(url):
+    """A git URL reduced to its host and path, whatever its protocol, login or ending."""
+    if "://" not in url:
+        login_host, _, path = url.partition(":")
+        url = "ssh://%s/%s" % (login_host, path)
+    parts = urlsplit(url)
+    path = parts.path.strip("/")
+    return (parts.hostname or "", (path[:-4] if path.endswith(".git") else path).lower())
+
+
+def git_folders(profile):
+    """Every Git folder under /Users that the user can list, and those of this repo."""
+    folders = must_json("databricks", "repos", "list", "--path-prefix", "/Users",
+                        "-p", profile, "-o", "json") or []
+    origin = same_repo(must("git", "remote", "get-url", "origin").strip())
+    return folders, [f for f in folders if same_repo(f.get("url", "")) == origin]
+
+
+# --- branch ---------------------------------------------------------------------------------------
+
+def cmd_branch(args):
+    settings = Settings.of_work_tree()
+    settings.check_name(args.name)
+    target = settings["target_branch"]
+    if args.folder:
+        profile = settings["databricks_profile"]
+    else:
+        root = settings["worktree_root"]
+    if remote_head(args.name):
+        raise CallError("the branch %s already exists on the remote" % args.name)
+    start = fetch(target)
+    origin = "from origin/%s %s" % (target, start[:12])
+    if args.folder:
+        place_folder(args.name, profile, start, origin)
+    path = os.path.normpath(os.path.join(worktrees()[0]["path"], root, args.name))
+    must("git", "worktree", "add", "--quiet", "--no-track", "-b", args.name, path, start)
+    raise Outcome("PLACED", "%s in the worktree %s, %s" % (args.name, path, origin))
+
+
+def place_folder(name, profile, start, origin):
+    user = must_json("databricks", "current-user", "me", "-p", profile, "-o", "json")["userName"]
+    mine = [f for f in git_folders(profile)[1] if f["path"].startswith("/Users/%s/" % user)]
+    if len(mine) != 1:
+        raise CallError("%d Git folders of this repo under /Users/%s, one is needed%s"
+                        % (len(mine), user, "".join(": " + f["path"] for f in mine)))
+    folder = str(mine[0]["id"])
+
+    def read():
+        now = must_json("databricks", "repos", "get", folder, "-p", profile, "-o", "json")
+        return now.get("branch"), now.get("head_commit_id")
+
+    old_branch, head = read()
+    must("git", "fetch", "--quiet", "origin")
+    if not head or call("git", "cat-file", "-e", head + "^{commit}").returncode:
+        raise CallError("the commit %s of the Git folder is not in the local clone: push it first" % head)
+    busy = uncommitted(mine[0]["path"], profile, head, changed_files(head, start))
+    if busy:
+        raise Outcome("BUSY", "%s stays on %s. Uncommitted files the switch would touch: %s"
+                      % (mine[0]["path"], old_branch, ", ".join(busy)))
+
+    # The empty lease refuses a branch that somebody has created since the check.
+    must("git", "push", "--quiet", "--force-with-lease=refs/heads/%s:" % name,
+         "origin", "%s:refs/heads/%s" % (start, name))
+    try:
+        if read() != (old_branch, head):
+            raise CallError("the Git folder has moved during the command")
+        try:
+            reason = cause(call("databricks", "repos", "update", folder, "--branch", name, "-p", profile))
+        except CallError as error:  # no answer in time: the folder may have moved all the same
+            reason = error
+        try:
+            now = read()
+        except CallError as error:
+            raise CallError("the Git folder may be on %s, its state could not be read: %s" % (name, error))
+        if now != (name, start):
+            raise CallError("the Git folder is not on the new branch: %s" % reason)
+    except (CallError, SystemExit) as error:
+        try:
+            delete_remote(name, start)
+            after = "the remote branch %s, just created, is deleted" % name
+        except CallError as second:
+            after = "the remote branch %s, just created, could not be deleted: %s" % (name, second)
+        if isinstance(error, SystemExit):
+            raise
+        raise CallError("%s. %s" % (error, after))
+    raise Outcome("PLACED", "%s in the Git folder %s, %s. The folder has left %s"
+                  % (name, mine[0]["path"], origin, old_branch))
+
+
+def uncommitted(folder, profile, head, paths):
+    """The paths whose content in the Git folder is not that of its head commit."""
+    with tempfile.TemporaryDirectory() as temp:
+
+        def differs(item):
+            number, path = item
+            copy = os.path.join(temp, str(number))
+            result = call("databricks", "workspace", "export", folder + "/" + path,
+                          "--format", "AUTO", "--file", copy, "-p", profile)
+            in_folder = result.returncode == 0
+            if not in_folder and not re.search(r"doesn't exist|does not exist|RESOURCE_DOES_NOT_EXIST",
+                                               result.stderr):
+                raise CallError("export of %s: %s" % (path, cause(result)))
+            listed = must("git", "ls-tree", "-z", head, "--", ":(literal,top)" + path)
+            if not listed or not in_folder:
+                return bool(listed) != in_folder
+            # --no-filters: the bytes as they are in the folder, not as git would store them.
+            return must("git", "hash-object", "--no-filters", copy).strip() != listed.split()[2]
+
+        with ThreadPoolExecutor(8) as pool:
+            return [path for path, bad in zip(paths, pool.map(differs, enumerate(paths))) if bad]
+
+
+# --- check and mr ---------------------------------------------------------------------------------
+
+class PushedBranch:
+    """A temporary detached worktree on a pushed branch, removed at the end."""
+
+    def __init__(self, branch):
+        self.branch = branch
+        self.sha = fetch(branch)
+
+    def __enter__(self):
+        self.settings = Settings.of_commit(self.sha, "the pushed branch " + self.branch)
+        fetch(self.settings["target_branch"])  # the checks may compare with it
+        self.temp = tempfile.mkdtemp(prefix="gitlab-flow-")
+        self.path = os.path.join(self.temp, "check")
+        try:
+            must("git", "worktree", "add", "--quiet", "--detach", self.path, self.sha)
+        except CallError:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        call("git", "worktree", "remove", "--force", self.path)
+        shutil.rmtree(self.temp, ignore_errors=True)
+        call("git", "worktree", "prune")
+
+    def run(self, label, command):
+        """Runs a command of the settings in the worktree. A failure is a CallError."""
+        try:
+            result = subprocess.run(command, cwd=self.path, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise CallError("%s cannot be started: %s" % (label, error))
+        if result.returncode:
+            print(result.stdout.rstrip())
+            raise CallError("%s failed on %s %s, output above"
+                            % (label, self.branch, self.sha[:12]))
+
+
+def cmd_check(args):
+    with PushedBranch(args.branch) as pushed:
+        pushed.run("checks", pushed.settings["checks"])
+    raise Outcome("PASS", "checks passed on %s %s" % (args.branch, pushed.sha[:12]))
+
+
+def cmd_mr(args):
+    description = os.path.abspath(args.description_file)
+    if not os.path.isfile(description):
+        raise CallError("no merge request created: the description file %s does not exist" % description)
+    pushed = PushedBranch(args.branch)  # a fetch that fails gives REFUSED: GitLab did not answer
+    try:
+        with pushed:
+            target = pushed.settings["target_branch"]
+            pushed.run("checks", pushed.settings["checks"])
+            if "title_check" in pushed.settings.values:
+                title_file = os.path.join(pushed.temp, "title")
+                with open(title_file, "w", encoding="utf-8") as file:
+                    file.write(args.title + "\n")
+                pushed.run("title_check", [word.replace("{title_file}", title_file)
+                                           for word in pushed.settings["title_check"]])
+    except CallError as error:
+        raise Outcome("CHECKS_FAILED", "no merge request created: %s" % error)
+
+    try:
+        created = must("glab", "mr", "create", "--source-branch", args.branch,
+                       "--target-branch", target, "--title", args.title,
+                       "--description-file", description, "--squash-before-merge",
+                       "--remove-source-branch=false", "--yes")
+        refusal = None
+    except CallError as error:
+        created, refusal = "", error
+    link = re.search(r"https?://\S+/merge_requests/(\d+)", plain(created))
+    try:
+        found = list_requests(args.branch, "--target-branch", target)
+    except CallError as error:
+        if not link:
+            raise Outcome("REFUSED", "state unknown, the merge request may exist: %s" % (refusal or error))
+        found = []
+    if not found and link:
+        raise Outcome("CREATED", "!%s %s" % (link.group(1), link.group(0)))
+    if not found:
+        raise Outcome("REFUSED", "no merge request created: %s"
+                      % (refusal or "GitLab lists no open request for %s" % args.branch))
+    request = found[0]
+    raise Outcome("CREATED", "!%s %s%s" % (request["iid"], request["web_url"],
+                                           "" if request.get("squash") else ". Its squash option is OFF"))
+
+
+# --- watch ----------------------------------------------------------------------------------------
+
+def cmd_watch(args):
+    seen = [event for event in args.seen.split(",") if event]
+    failing_since = None
+    while True:
+        try:
+            request = view_request(args.mr)
+            if "unreachable" in seen:
+                seen.remove("unreachable")
+            news(request, seen)
+            failing_since = None
+        except CallError as error:
+            failing_since = failing_since or time.monotonic()
+            if time.monotonic() - failing_since >= UNREACHABLE and "unreachable" not in seen:
+                tell("UNREACHABLE", "no answer about !%s for 10 minutes: %s" % (args.mr, error),
+                     seen, ["unreachable"])
+        time.sleep(POLL)
+
+
+def tell(word, facts, seen, events, details=""):
+    raise Outcome(word, "%s. Next: --seen %s" % (facts, ",".join(seen + events)), details)
+
+
+def news(request, seen):
+    """Ends the watch when the merge request has an event that is not in seen."""
+    name, state = "!%s" % request["iid"], request["state"]
+    if state == "closed":
+        raise Outcome("CLOSED", "%s was closed without a merge" % name)
+    if state == "merged":
+        target, sha = request["target_branch"], merge_commit(request)
+        fetch(target)
+        held = call("git", "merge-base", "--is-ancestor", sha, "origin/" + target).returncode == 0
+        if not held:
+            raise Outcome("MERGED", "%s, but origin/%s does NOT hold its commit %s"
+                          % (name, target, sha[:12]))
+        files = changed_files(sha + "^1", sha)
+        raise Outcome("MERGED", "%s: origin/%s holds its commit %s, %d changed files listed above"
+                      % (name, target, sha[:12], len(files)), "\n".join(files))
+
+    status, head = request.get("detailed_merge_status"), request["sha"]
+    conflict = "conflict:" + head
+    if conflict not in seen and (status == "conflict" or (
+            request.get("has_conflicts") and status not in ("checking", "unchecked", "preparing"))):
+        tell("BLOCKED", "%s conflicts with %s" % (name, request["target_branch"]), seen, [conflict])
+
+    pipeline = request.get("head_pipeline") or {}
+    if pipeline.get("status") in ("running", "failed", "canceled"):
+        failed = [job for job in pipeline_jobs(pipeline["id"])
+                  if job["status"] == "failed" and not job["allow_failure"]
+                  and "job:%s" % job["id"] not in seen]
+        if failed:
+            tell("BLOCKED", "%s, failed: %s" % (
+                name, ", ".join("%s (job %s)" % (job["name"], job["id"]) for job in failed)),
+                seen, ["job:%s" % job["id"] for job in failed],
+                "\n".join("--- %s\n%s" % (job["name"], log_end(job["id"])) for job in failed))
+
+    ready = "ready:" + head
+    if status == "mergeable" and ready not in seen:
+        url = request["web_url"]
+        if not (request.get("user") or {}).get("can_merge"):
+            page = "the page is not opened, because your login may not merge"
+        elif call("open", "-a", "Google Chrome", url).returncode:
+            page = "the page could not be opened in Chrome"
+        else:
+            page = "the page is open in Chrome"
+        tell("READY", "%s can be merged, %s: %s" % (name, page, url), seen, [ready])
+
+
+# --- run ------------------------------------------------------------------------------------------
+
+def cmd_run(args):
+    request = view_request(args.mr)
+    if request["state"] == "opened":
+        retry_open(request, args)
+    if request["state"] != "merged":
+        raise CallError("!%s is %s" % (args.mr, request["state"]))
+    commit, target = merge_commit(request), request["target_branch"]
+    fetch(target)
+    settings = Settings.of_commit(commit, "the merge commit " + commit[:12])
+    if target != settings["target_branch"]:
+        raise CallError("!%s targets %s, not %s" % (args.mr, target, settings["target_branch"]))
+    bundle = next((b for b, jobs in settings["runs"].items() if args.job in jobs), None)
+    if not bundle:
+        raise CallError("%s is not in the runs of %s, it is never started" % (args.job, settings.where))
+    Run(args, request, settings["runs"], bundle, commit, target).carry()
+
+
+def retry_open(request, args):
+    """On an open merge request, only a failed job of the head pipeline can be started again."""
+    if not args.retry:
+        raise CallError("!%s is not merged yet" % args.mr)
+    pipeline = request.get("head_pipeline") or {}
+    jobs = pipeline_jobs(pipeline["id"]) if pipeline else []
+    job = next((j for j in jobs if j["name"] == args.job), None)
+    if not job or job["status"] != "failed":
+        raise CallError("%s has not failed in the pipeline of !%s (%s)"
+                        % (args.job, args.mr, job["status"] if job else "no such job"))
+    job = follow(project("jobs/%s/retry" % job["id"], "-X", "POST"))
+    if job["status"] != "success":
+        job_failed(job)
+    raise Outcome("SUCCESS", "%s (job %s) passed in the pipeline of !%s, still open"
+                  % (job["name"], job["id"], args.mr))
+
+
+def follow(job):
+    """Reads a job until it has ended."""
+    failing_since = None
+    while True:
+        try:
+            job = project("jobs/%s" % job["id"])
+            failing_since = None
+            if job["status"] in ("success", "failed", "canceled", "skipped"):
+                return job
+        except CallError as error:
+            failing_since = failing_since or time.monotonic()
+            if time.monotonic() - failing_since >= UNREACHABLE:
+                raise CallError("%s (job %s) was started, its end is unknown: %s"
+                                % (job["name"], job["id"], error))
+        time.sleep(POLL)
+
+
+def job_failed(job):
+    reason = " (%s)" % job["failure_reason"] if job.get("failure_reason") else ""
+    raise Outcome("FAIL", "%s (job %s) is %s%s, end of its log above"
+                  % (job["name"], job["id"], job["status"], reason), log_end(job["id"]))
+
+
+class Run:
+    """One job of the settings' runs, in the target branch's pipeline of the merge commit."""
+
+    def __init__(self, args, request, runs, bundle, commit, target):
+        self.name, self.retry = args.job, args.retry
+        self.removes = set(re.split(r"[,\s]+", args.removes)) - {""}
+        self.repo = request["references"]["full"].rsplit("!", 1)[0]
+        self.deploys = {jobs[0] for jobs in runs.values()}
+        self.bundle, self.deploy = bundle, runs[bundle][0]
+        self.commit, self.target = commit, target
+
+    def carry(self):
+        """Applies the rules in order, and again at each reading, until the job can be started."""
+        deadline = time.monotonic() + START_WAIT
+        while True:
+            waiting = self.step()
+            if time.monotonic() >= deadline:
+                raise CallError("%s was not started, after 5 minutes: %s" % (self.name, waiting))
+            time.sleep(POLL)
+
+    def step(self):
+        """One reading. Ends the command, or returns what it waits for."""
+        pipeline = self.pipeline()
+        if not pipeline:
+            return "no pipeline of %s for the merge commit %s" % (self.target, self.commit[:12])
+        self.refuse_if_newer(pipeline)
+        jobs = {job["name"]: job for job in pipeline_jobs(pipeline["id"])}
+        job = jobs.get(self.name)
+        if not job:
+            return "no such job in pipeline %s" % pipeline["id"]
+        waiting = self.check_needs(pipeline, jobs)
+        if waiting:
+            return waiting
+
+        status = job["status"]
+        if status in ACTIVE:
+            self.report(follow(job))
+        if status == "success":
+            deploy = jobs.get(self.deploy)
+            if self.name == self.deploy or not deploy or self.after(job, deploy):
+                if not (self.retry and self.problem(job)):
+                    self.report(job)
+            self.start(job, "retry")  # a retry asked for, or a run older than its deploy
+        if status in ("failed", "canceled"):
+            if not self.retry:
+                self.report(job)
+            self.start(job, "retry")
+        if status == "manual":
+            self.start(job, "play")
+        return "its status is %s in pipeline %s" % (status, pipeline["id"])
+
+    def pipeline(self):
+        found = project_pages("pipelines?ref=%s&sha=%s&source=push"
+                              % (quote(self.target, safe=""), self.commit))
+        return next(found, None)
+
+    def refuse_if_newer(self, pipeline):
+        """Rule 1: an older deploy never follows a newer one."""
+        for newer in project_pages("pipelines?ref=%s&order_by=id&sort=desc" % quote(self.target, safe="")):
+            if newer["id"] <= pipeline["id"]:
+                return
+            started = [job for job in pipeline_jobs(newer["id"], retried=True)
+                       if job["name"] == self.deploy and job["status"] not in NOT_STARTED
+                       and not (job["status"] == "canceled" and not job.get("started_at"))]
+            if started:
+                last = max(started, key=lambda job: job["id"])
+                raise Outcome("NEWER", "nothing started: the newer pipeline %s has started %s, status %s. "
+                              "The bundle %s is %s there" % (
+                                  newer["id"], self.deploy, last["status"], self.bundle,
+                                  "deployed" if last["status"] == "success" else "NOT deployed"))
+
+    def check_needs(self, pipeline, jobs):
+        """Rule 2: every job that this one needs has succeeded. Returns what may still come.
+
+        The deploy of the bundle counts as a need, even where the pipeline file does not say so."""
+        for name in {self.deploy, *self.needs(pipeline)} - {self.name}:
+            need = jobs.get(name)
+            if not need:  # an optional need, absent from this pipeline
+                continue
+            if need["status"] in ACTIVE or need["status"] == "created":
+                return "the job %s it needs is %s" % (name, need["status"])
+            problem = self.problem(need)
+            if problem:
+                raise CallError("%s needs %s, which has not succeeded: %s" % (self.name, name, problem))
+        return None
+
+    def needs(self, pipeline):
+        """The names in the job's needs. Only the GraphQL API of GitLab gives them."""
+        after = ""
+        while True:
+            query = ("query { project(fullPath: %s) { pipeline(iid: %s) { jobs(first: 100%s) { "
+                     "pageInfo { hasNextPage endCursor } nodes { name needs { nodes { name } } } } } } }"
+                     % (json.dumps(self.repo), json.dumps(str(pipeline["iid"])), after))
+            answer = must_json("glab", "api", "graphql", "-f", "query=" + query)
+            try:
+                page = answer["data"]["project"]["pipeline"]["jobs"]
+            except (KeyError, TypeError):
+                raise CallError("GitLab did not give the needs of %s" % self.name)
+            for node in page["nodes"]:
+                if node["name"] == self.name:
+                    return [need["name"] for need in node["needs"]["nodes"]]
+            if not page["pageInfo"]["hasNextPage"]:
+                raise CallError("GitLab did not give the needs of %s" % self.name)
+            after = ", after: " + json.dumps(page["pageInfo"]["endCursor"])
+
+    @staticmethod
+    def after(job, deploy):
+        """True if the job started after the end of the deploy. GitLab gives both in one time zone."""
+        return bool(deploy.get("finished_at")) and job["started_at"] >= deploy["finished_at"]
+
+    def start(self, job, action):
+        try:
+            job = project("jobs/%s/%s" % (job["id"], action), "-X", "POST")
+        except CallError as error:
+            raise CallError("%s could not be started, or its start is unknown: %s" % (self.name, error))
+        self.report(follow(job))
+
+    def problem(self, job):
+        """Why an ended job has not succeeded, or None."""
+        if job["status"] != "success":
+            return "its status is %s" % job["status"]
+        if job["name"] not in self.deploys:
+            return None
+        deleted, names = None, set()
+        for attempt in range(3):  # the end of a log can come a little after the end of its job
+            for line in job_log(job["id"]):
+                count = re.search(r"Resources: \d+ created, \d+ changed, (\d+) deleted", line)
+                if count:
+                    deleted = (deleted or 0) + int(count.group(1))
+                name = re.match(r"(?:Deleted|Recreated) (\S+)$", line.strip())
+                if name:
+                    names.add(name.group(1))
+            if deleted is not None:
+                break
+            time.sleep(POLL)
+        if deleted is None:
+            return "its log has no Resources: count, so deletions are unknown"
+        unexpected = sorted(names - self.removes)
+        if unexpected:
+            return "it deleted or recreated %s, which the change does not remove" % ", ".join(unexpected)
+        if deleted > len(names):
+            return "it deleted %d resources, and its log names %d of them" % (deleted, len(names))
+        return None
+
+    def report(self, job):
+        if job["status"] != "success":
+            job_failed(job)
+        problem = self.problem(job)
+        if problem:
+            raise Outcome("FAIL", "%s (job %s) ended, but %s" % (job["name"], job["id"], problem),
+                          log_end(job["id"]))
+        raise Outcome("SUCCESS", "%s (job %s) succeeded%s" % (
+            job["name"], job["id"],
+            ", no unexpected deletion" if job["name"] in self.deploys else ""))
+
+
+# --- clean ----------------------------------------------------------------------------------------
+
+def cmd_clean(args):
+    branch = args.branch
+    settings = Settings.of_work_tree()
+    settings.check_name(branch)
+    target = settings["target_branch"]
+    if branch == target:
+        raise CallError("%s is the target branch" % branch)
+
+    if list_requests(branch):
+        raise CallError("a merge request is open for %s" % branch)
+    merged = list_requests(branch, "--merged", "--target-branch", target, "--author=@me")
+    if not merged:
+        raise CallError("no merged request of yours from %s into %s" % (branch, target))
+    request = max(merged, key=lambda r: r["iid"])
+    sha = request["sha"]
+    found = call("git", "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)
+    local = found.stdout.strip() if found.returncode == 0 else None
+    remote = remote_head(branch)
+    for place, head in (("local", local), ("remote", remote)):
+        if head and head != sha:
+            raise CallError("the %s branch is on %s, and !%s merged %s"
+                            % (place, head[:12], request["iid"], sha[:12]))
+
+    every, ours = git_folders(settings["databricks_profile"])
+    if not every:
+        raise CallError("Databricks lists no Git folder, so their branches are unknown")
+    for folder in ours:
+        if folder.get("branch") == branch:
+            raise CallError("the Git folder %s is on it" % folder["path"])
+
+    trees = worktrees()
+    main = trees[0]["path"]
+    if trees[0]["branch"] == branch:
+        raise CallError("the main clone %s is on it" % main)
+    tree = next((t["path"] for t in trees if t["branch"] == branch), None)
+    if tree and os.path.isdir(tree):
+        here, inside = os.path.realpath(os.getcwd()), os.path.realpath(tree)
+        if os.path.commonpath([here, inside]) == inside:
+            raise CallError("the current directory is inside its worktree %s" % tree)
+        kept = files_to_keep(tree)
+        if kept:
+            raise CallError("its worktree %s holds %d files that are not in git: %s"
+                            % (tree, len(kept), ", ".join(kept[:20])))
+    target_sha = fetch(target)
+
+    done = []
+    os.chdir(main)
+    try:
+        if tree:
+            must("git", "worktree", "remove", tree)
+            done.append("worktree %s removed" % tree)
+        if local:
+            if must("git", "rev-parse", "refs/heads/" + branch).strip() != sha:
+                raise CallError("the local branch has a new commit")
+            must("git", "branch", "--quiet", "-D", branch)
+            done.append("local branch deleted")
+        if remote:
+            delete_remote(branch, sha)
+            done.append("remote branch deleted")
+    except CallError as error:
+        raise CallError("%s. Already done: %s" % (error, ", ".join(done) or "nothing"))
+    try:
+        done.append(refresh(main, target, target_sha))
+    except CallError as error:
+        done.append("main clone not moved: %s" % error)
+    raise Outcome("CLEANED", "%s: %s" % (branch, ", ".join(done)))
+
+
+def files_to_keep(tree):
+    """The uncommitted files of a worktree, and its ignored files that git would delete unseen."""
+    kept = []
+    for entry in must("git", "status", "--porcelain", "-z", "--no-renames", "--ignored",
+                      "--untracked-files=all", cwd=tree).split("\0"):
+        code, path = entry[:2], entry[3:]
+        if path and not (code == "!!" and DISPOSABLE & set(path.split("/"))):
+            kept.append(path)
+    return kept
+
+
+def refresh(main, target, sha):
+    """Moves a main clone that is detached, unchanged and has no commit of its own."""
+    if call("git", "symbolic-ref", "--quiet", "HEAD").returncode == 0:
+        return "main clone left on its branch"
+    if must("git", "status", "--porcelain", "--untracked-files=no"):
+        return "main clone left as it is, it has uncommitted changes"
+    if call("git", "merge-base", "--is-ancestor", "HEAD", sha).returncode:
+        return "main clone left as it is, its commit is not in origin/%s" % target
+    must("git", "checkout", "--quiet", "--detach", "origin/" + target)
+    return "main clone moved to origin/%s %s" % (target, sha[:12])
+
+
+# --- Command line ---------------------------------------------------------------------------------
+
+def parser():
+    main = argparse.ArgumentParser(
+        prog="gitlab-flow", description="Carries a change from a new branch to its merge and its jobs. "
+        "Each command ends with one line: an outcome word, then the facts.")
+    commands = main.add_subparsers(dest="command", required=True, metavar="command")
+
+    def add(name, function, otherwise, outcomes, text):
+        sub = commands.add_parser(name, help=text, description="%s Outcomes: %s." % (text, outcomes))
+        sub.set_defaults(function=function, otherwise=otherwise)
+        return sub
+
+    def number(text):
+        if not re.fullmatch(r"!?\d+", text):
+            raise argparse.ArgumentTypeError("a merge request number is needed, not %s" % text)
+        return text.lstrip("!")
+
+    sub = add("branch", cmd_branch, "FAIL", "PLACED, BUSY, FAIL",
+              "Creates a branch from the remote target branch and puts a working repo on it.")
+    sub.add_argument("name")
+    where = sub.add_mutually_exclusive_group(required=True)
+    where.add_argument("--worktree", action="store_true", help="in a new local git worktree")
+    where.add_argument("--folder", action="store_true", help="in your Databricks Git folder")
+
+    sub = add("check", cmd_check, "FAIL", "PASS, FAIL", "Runs the project's checks on a pushed branch.")
+    sub.add_argument("branch")
+
+    sub = add("mr", cmd_mr, "REFUSED", "CREATED, CHECKS_FAILED, REFUSED",
+              "Runs the checks on a pushed branch, then creates its merge request.")
+    sub.add_argument("branch")
+    sub.add_argument("--title", required=True)
+    sub.add_argument("--description-file", required=True, metavar="PATH")
+
+    sub = add("watch", cmd_watch, "UNREACHABLE", "READY, BLOCKED, MERGED, CLOSED, UNREACHABLE",
+              "Waits for the next event of a merge request.")
+    sub.add_argument("mr", type=number)
+    sub.add_argument("--seen", default="", metavar="EVENTS",
+                     help="the value that the last watch gave after --seen")
+
+    sub = add("run", cmd_run, "FAIL", "SUCCESS, FAIL, NEWER",
+              "Starts one allowed job of a merged request and follows it to its end.")
+    sub.add_argument("mr", type=number)
+    sub.add_argument("job")
+    sub.add_argument("--removes", default="", metavar="NAMES",
+                     help="resources the change removes or recreates, for example jobs.a,pipelines.b")
+    sub.add_argument("--retry", action="store_true",
+                     help="start a failed job again, only when the user has asked for it")
+
+    sub = add("clean", cmd_clean, "IN USE", "CLEANED, IN USE",
+              "Deletes a merged branch and its worktree when nothing uses them.")
+    sub.add_argument("branch")
+    return main
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        args.function(args)
+    except CallError as error:
+        end = Outcome(args.otherwise, str(error))
+    except Outcome as outcome:
+        end = outcome
+    if end.details:
+        print(end.details)
+    print("%s %s" % (end.word, " ".join(end.facts.split())), flush=True)
+    return 1 if end.word in STOPPED else 0
+
+
+if __name__ == "__main__":
+    # A stopped command still removes its temporary worktree.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.exit(main())

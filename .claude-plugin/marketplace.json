@@ -1,0 +1,12 @@
+{
+  "name": "claude-dbx-gitlab-flow",
+  "description": "The gitlab-flow plugin",
+  "owner": { "name": "gino1902" },
+  "plugins": [
+    {
+      "name": "gitlab-flow",
+      "source": "./",
+      "description": "Carries a change from a new branch to its merge in GitLab and its allowed deploy jobs."
+    }
+  ]
+}

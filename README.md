@@ -1,2 +1,112 @@
 # claude-dbx-gitlab-flow
-Claude Code plugin for GitLab repos where Claude Code and Databricks Genie Code work together. It creates the branch, runs the checks, opens the merge request, watches it, starts the allowed deploy jobs after the merge, then cleans up. You only click Merge. Each repo keeps its own rules in one settings file.
+
+`gitlab-flow` is a Claude Code plugin for GitLab repos where Claude Code and Databricks Genie Code work together. Claude creates the branch, runs the checks, opens the merge request, watches it, starts the allowed deploy jobs after the merge, then cleans up. You only click Merge.
+
+The plugin holds what is the same in every repo. Each repo keeps its own rules in `.claude/gitlab-flow.json`.
+
+## Prerequisites
+
+In GitLab:
+
+- Databricks bundles are deployed by manual jobs. Their CLI prints the line `Resources: <n> created, <n> changed, <n> deleted` (read in the source of version 1.21.0), and names each deleted resource. That is the default: the direct engine, without `-q`.
+- A merge creates a merge commit.
+- "Pipelines must succeed" is on. If it is off, GitLab calls a request mergeable before its checks have run, and the page opens too early.
+
+In Databricks:
+
+- Each user has one Git folder of the repo, under `/Users`.
+- That folder does not use the Git CLI. Databricks leaves such folders out of its list, so `branch --folder` would not find it, and `clean` would not see that a branch is in use there.
+- `branch --folder` has not been tried with notebooks in the repo. If Databricks exports them under another name, the outcome is BUSY and nothing moves.
+
+On the laptop:
+
+- macOS with Chrome, and Python 3.9 or later.
+- `git`, `glab` and `databricks`, signed in.
+- A stored git credential that can read this repo.
+
+## Installation
+
+Once per clone of your project, from that clone:
+
+```sh
+claude plugin marketplace add gino1902/claude-dbx-gitlab-flow
+claude plugin install gitlab-flow@claude-dbx-gitlab-flow --scope project
+```
+
+The plugin has no version number. Each commit is a new version, and updates are manual by default:
+
+```sh
+claude plugin update gitlab-flow@claude-dbx-gitlab-flow
+```
+
+## Settings file
+
+Commit `.claude/gitlab-flow.json` in your project. The names below are invented.
+
+```json
+{
+  "target_branch": "develop",
+  "branch_pattern": "^(feat|fix|docs)/[a-z0-9-]+$",
+  "worktree_root": "../my-project-worktrees",
+  "checks": ["sh", "scripts/checks.sh"],
+  "title_check": ["sh", "scripts/check_title.sh", "{title_file}"],
+  "databricks_profile": "my-dev-profile",
+  "runs": {
+    "sales": ["deploy_sales_dev", "run_sales_dev"],
+    "stock": ["deploy_stock_dev", "run_stock_dev"]
+  }
+}
+```
+
+| Key | Meaning |
+| :- | :- |
+| `target_branch` | The branch that changes start from and merge into |
+| `branch_pattern` | The names that the plugin handles, as a Python regular expression for the whole name. Leave out your protected branches |
+| `worktree_root` | Where the worktrees go, relative to the main clone |
+| `checks` | The command that checks a pushed branch. It runs in a temporary worktree, and any exit code but 0 is a failure |
+| `title_check` | Optional. The command that checks the title of the merge request. `{title_file}` becomes the path of a file that holds the title |
+| `databricks_profile` | The profile of the Databricks CLI that sees the Git folders |
+| `runs` | For each bundle, its deploy job, then the job that follows it. A job that is not listed is never started, so list your development jobs only |
+
+`branch` and `clean` read the file of the work tree you run them from. `check` and `mr` read the one of the pushed branch, and `run` the one of the merge commit, so the list of jobs is always one that somebody has merged.
+
+This file guards against mistakes. Your security boundary is still GitLab's protected branches and environments.
+
+## Commands
+
+Claude runs these for you. Each one ends with a line that starts with an outcome word, and none of them merges.
+
+| Command | Outcomes |
+| :- | :- |
+| `gitlab-flow branch <name> --worktree` or `--folder` | PLACED, BUSY, FAIL |
+| `gitlab-flow check <branch>` | PASS, FAIL |
+| `gitlab-flow mr <branch> --title <title> --description-file <path>` | CREATED, CHECKS_FAILED, REFUSED |
+| `gitlab-flow watch <mr> [--seen <events>]` | READY, BLOCKED, MERGED, CLOSED, UNREACHABLE |
+| `gitlab-flow run <mr> <job> [--removes <names>] [--retry]` | SUCCESS, FAIL, NEWER |
+| `gitlab-flow clean <branch>` | CLEANED, IN USE |
+
+The watch stops when you close the Claude Code session. Ask Claude to watch the request again in the next one.
+
+## Text for Genie Code
+
+Genie Code loads no plugin. Copy this text into the `AGENTS.md` of your project, and copy it again when it changes here.
+
+```markdown
+### Branches and merge requests (Genie Code)
+
+Claude Code creates the branches, puts the Git folder on them, opens the merge requests, starts the development jobs after the merge and cleans up the merged branches. Genie Code does none of these steps.
+
+* When a change needs a new branch, ask the user to have Claude Code create it. Do not create or switch a branch in the Git folder.
+* When a change is finished, commit the files you changed, each given by its path, and no other file. Another owner can have unfinished files in the same folder. Do not ask for approval of these files.
+* Push the branch, then say: "Pushed <branch>: <what changed>". The user passes this on to Claude Code.
+* If the user pastes an error of the checks, correct the change, then commit and push again on the same branch.
+* After the merge, do not push to that branch again. A correction is a new change, on a new branch.
+```
+
+## Tests
+
+```sh
+python3 -m unittest discover tests
+```
+
+The tests use real git on temporary repos, with fake `glab`, `databricks` and `open` commands that replay invented answers. They need no GitLab and no Databricks, and run with two invented projects.
