@@ -23,19 +23,43 @@ On the laptop:
 - macOS with Chrome, and Python 3.9 or later.
 - `git`, `glab` and `databricks`, signed in.
 
-## Installation
+## Installation and first use
 
-Once per clone of your project, from that clone:
+### Set up the project, once
+
+1. In a clone of your project, install the plugin:
+
+   ```sh
+   claude plugin marketplace add gino1902/claude-dbx-gitlab-flow
+   claude plugin install gitlab-flow@claude-dbx-gitlab-flow --scope project
+   ```
+
+   This adds the plugin to `.claude/settings.json`.
+2. Create `.claude/gitlab-flow.json`, as described in [Settings file](#settings-file). The plugin does nothing without it.
+3. Look for what your project already says about branches and merge requests, in its hooks, its permission rules, `CLAUDE.md` and `AGENTS.md`. A rule that forbids Claude to create a merge request or to start a job also stops the plugin.
+4. If Genie Code works in the project, copy the [text for Genie Code](#text-for-genie-code) into `AGENTS.md`.
+5. Merge these changes into your target branch the way you do today. The plugin reads its settings from the branches on GitLab, so it cannot carry a change before they are there.
+
+### Set up each clone
+
+1. Update the clone, so that it holds `.claude/gitlab-flow.json`.
+2. Run the two commands above, unless you have just done it in this clone. Each colleague runs both.
+3. Check that you are signed in: `glab auth status`, then `databricks current-user me -p <your profile>`.
+4. Start a new Claude Code session in the clone. A session that was already open does not see the plugin.
+5. Ask Claude: "Run `gitlab-flow branch Bad_Name --worktree`". The answer must be `FAIL the name Bad_Name does not match branch_pattern`. It creates nothing, and shows that Claude finds the command and reads your settings. If your pattern accepts `Bad_Name`, use a name that it refuses.
+
+### Carry a first change
+
+Ask Claude for a small change, for example: "Start a branch to correct the typo in the guide, and take it to the merge request." Claude creates the branch, commits, pushes, and gives you the link. When the page opens in Chrome, click Merge. Claude sees it, starts the jobs that the change needs, and cleans up.
+
+If the change is already pushed, say so: "feat/my-change is pushed, take it from there."
+
+### Update
+
+The plugin has no version number: each commit is a new version. Updates are manual by default, and take effect in the next session:
 
 ```sh
-claude plugin marketplace add gino1902/claude-dbx-gitlab-flow
-claude plugin install gitlab-flow@claude-dbx-gitlab-flow --scope project
-```
-
-The plugin has no version number. Each commit is a new version, and updates are manual by default:
-
-```sh
-claude plugin update gitlab-flow@claude-dbx-gitlab-flow
+claude plugin update gitlab-flow@claude-dbx-gitlab-flow --scope project
 ```
 
 ## Settings file
