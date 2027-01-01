@@ -287,6 +287,12 @@ class Base:
             self.flow("branch", "feat/one", "--folder")
         self.assertIsNone(self.remote_sha("feat/one"))
 
+    def test_branch_folder_interrupted_deletes_the_remote_branch(self):
+        self.git_folder()
+        with self.during_update(KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+            self.flow("branch", "feat/one", "--folder")
+        self.assertIsNone(self.remote_sha("feat/one"))
+
     def test_branch_folder_fail_on_a_commit_that_was_not_pushed(self):
         self.git_folder("moved")
         self.outcome(self.flow("branch", "feat/one", "--folder"), "FAIL", "not in the local clone")
@@ -317,6 +323,13 @@ class Base:
         self.outcome(self.flow("check", "feat/one"), "FAIL", "checks failed")
         self.assertIn("broken is not allowed", self.details)
         self.assert_no_worktree_left(2)
+
+    def test_check_keeps_a_worktree_whose_disk_is_absent(self):
+        path, _ = self.push_branch()
+        os.rename(path, path + "-absent")
+        self.flow("check", "feat/one")
+        os.rename(path + "-absent", path)
+        self.assertEqual(self.git("branch", "--show-current", cwd=path), "feat/one")
 
     def test_check_reads_the_settings_of_the_pushed_branch(self):
         self.push_branch(files=[(".claude/gitlab-flow.json", json.dumps({"target_branch": self.target}))])
@@ -358,6 +371,18 @@ class Base:
     def test_mr_refused_without_a_description_file(self):
         self.outcome(self.flow("mr", "feat/one", "--title", "x", "--description-file", "absent.md"),
                      "REFUSED", "absent.md does not exist")
+
+    def test_mr_checks_failed_when_the_branch_moves_during_the_checks(self):
+        path, _ = self.push_branch()
+        run = flow.PushedBranch.run
+
+        def push_after(pushed, *args):
+            run(pushed, *args)
+            self.git("commit", "-q", "--allow-empty", "-m", "late", cwd=path)
+            self.git("push", "-q", "origin", "feat/one", cwd=path)
+        with mock.patch.object(flow.PushedBranch, "run", push_after):
+            self.outcome(self.mr(), "CHECKS_FAILED", "has moved")
+        self.assertEqual(self.calls("mr create"), [])
 
     def test_mr_checks_failed(self):
         self.push_branch(files=[("broken", "")])
@@ -423,6 +448,35 @@ class Base:
         self.assertNotIn("optional", line)
         self.assertIn("the cause", self.details)
         self.outcome(self.flow_again("watch", "7", "--seen", "ready:abc,job:1"), "CLOSED")
+
+    def test_watch_blocked_by_a_pipeline_that_ended_without_a_failed_job(self):
+        for status in "failed", "canceled":
+            with self.subTest(status=status):
+                self.doCleanups()
+                self.setUp()
+                self.answer("mr view 7", *[self.request(detailed_merge_status="ci_must_pass", head_pipeline={
+                    "id": 50, "status": status, "yaml_errors": "jobs:x is wrong"})] * 3,
+                    self.request(state="closed"))
+                self.answer("pipelines/50/jobs", [])
+                self.outcome(self.flow("watch", "7"), "BLOCKED", "pipeline 50 is " + status,
+                             "jobs:x is wrong", "--seen pipeline:50")
+                self.outcome(self.flow_again("watch", "7", "--seen", "pipeline:50"), "CLOSED")
+
+    def test_watch_ready_when_the_page_cannot_be_opened(self):
+        self.answer("mr view 7", self.request(detailed_merge_status="mergeable", head_pipeline=None))
+        call = flow.call
+
+        def without_open(*args, **options):
+            if args[0] == "open":
+                raise flow.CallError("open is not installed")
+            return call(*args, **options)
+        with mock.patch.object(flow, "call", without_open):
+            self.outcome(self.flow("watch", "7"), "READY", "could not be opened")
+
+    def test_watch_merged_without_a_merge_commit(self):
+        self.answer("mr view 7", self.request(state="merged"))
+        self.outcome(self.flow("watch", "7"), "MERGED", "no merge commit")
+        self.assertEqual(self.clock.now, 1000)
 
     def test_watch_blocked_by_a_conflict(self):
         self.answer("mr view 7", self.request(detailed_merge_status="checking", has_conflicts=True,
@@ -578,6 +632,15 @@ class Base:
     def test_run_rule_4_a_job_older_than_its_deploy_does_not_count(self):
         self.merged(self.a_job(3, self.deploy, "success"), self.a_job(2, self.job, "success"))
         self.answer("jobs/3/trace", log())
+        self.answer("jobs/2/retry", self.a_job(5, self.job, "pending"))
+        self.answer("jobs/5$", self.a_job(5, self.job, "success"))
+        self.outcome(self.flow("run", "7", self.job), "SUCCESS", "job 5")
+
+    def test_run_rule_4_a_running_job_older_than_its_deploy_does_not_count(self):
+        deploy = self.a_job(3, self.deploy, "success")
+        self.merged([deploy, self.a_job(2, self.job, "running")], [deploy, self.a_job(2, self.job, "success")])
+        self.answer("jobs/3/trace", log())
+        self.answer("jobs/2$", self.a_job(2, self.job, "success"))
         self.answer("jobs/2/retry", self.a_job(5, self.job, "pending"))
         self.answer("jobs/5$", self.a_job(5, self.job, "success"))
         self.outcome(self.flow("run", "7", self.job), "SUCCESS", "job 5")
@@ -749,6 +812,12 @@ class Base:
                 arrange(path)
                 self.outcome(self.flow("clean", "feat/one"), "IN USE", reason)
                 self.assert_kept(path)
+
+    def test_clean_in_use_by_a_git_folder_with_another_host_in_its_url(self):
+        folder = {"path": "/Users/x/repo", "url": "https://other.example.com" + self.remote, "branch": "feat/one"}
+        path = self.merged_branch([folder])
+        self.outcome(self.flow("clean", "feat/one"), "IN USE", "the Git folder /Users/x/repo is on it")
+        self.assert_kept(path)
 
     def test_clean_in_use_on_a_name_it_does_not_handle(self):
         self.outcome(self.flow("clean", self.target), "IN USE", "branch_pattern")

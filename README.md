@@ -9,7 +9,7 @@ The plugin holds what is the same in every repo. Each repo keeps its own rules i
 In GitLab:
 
 - Databricks bundles are deployed by manual jobs. Their CLI prints the line `Resources: <n> created, <n> changed, <n> deleted` (read in the source of version 1.21.0), and names each deleted resource. That is the default: the direct engine, without `-q`.
-- A merge creates a merge commit.
+- The merge method is "Merge commit". The semi-linear and fast-forward methods are not handled.
 - "Pipelines must succeed" is on. If it is off, GitLab calls a request mergeable before its checks have run, and the page opens too early.
 
 In Databricks:
@@ -66,7 +66,7 @@ Commit `.claude/gitlab-flow.json` in your project. The names below are invented.
 | `checks` | The command that checks a pushed branch. It runs in a temporary worktree, and any exit code but 0 is a failure |
 | `title_check` | Optional. The command that checks the title of the merge request. `{title_file}` becomes the path of a file that holds the title |
 | `databricks_profile` | The profile of the Databricks CLI that sees the Git folders |
-| `runs` | For each bundle, its deploy job, then the job that follows it. A job that is not listed is never started, so list your development jobs only |
+| `runs` | For each bundle, its deploy job, then the job that follows it. After a merge, a job that is not listed is never started, so list your development jobs only. On an open merge request, this list does not apply: `--retry` can rerun any failed job of its pipeline, when you ask for it |
 
 `branch` and `clean` read the file of the work tree you run them from. `check` and `mr` read the one of the pushed branch, and `run` the one of the merge commit, so the list of jobs is always one that somebody has merged.
 

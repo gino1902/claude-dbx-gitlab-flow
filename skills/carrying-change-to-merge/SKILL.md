@@ -18,7 +18,7 @@ In GitLab, the user only clicks Merge. You do every other step with the `gitlab-
 - If a permission rule or a hook blocks a command, name that rule to the user and stop.
 - Use `run --retry` only when the user has just asked to retry that job. A cause that looks temporary is not a request.
 - Never merge. The merge is the user's approval.
-- Start only the jobs listed in `runs` of `.claude/gitlab-flow.json`, and never add a job there to be able to start it. If a change needs another job, name it to the user, who decides.
+- After a merge, start only the jobs listed in `runs` of `.claude/gitlab-flow.json`, and never add a job there to be able to start it. If a change needs another job, name it to the user, who decides.
 - Start at the task that fits the state of the change. For a branch already pushed, that is task 2.2. For a merge request already open or merged, that is task 2.3: its number comes from the CREATED line or from the user. Ask for it if you do not have it, because a guessed number can be somebody else's request.
 
 ## Phase 1: the change is pushed on its own branch
@@ -79,7 +79,7 @@ Result: PASS.
 | Outcome | Message | Next |
 | :- | :- | :- |
 | CREATED | To the user: the link. If the line says that the squash option is off, ask them to tick it before the merge | Task 2.3, in the same turn |
-| CHECKS_FAILED | To the owner: the error | Task 1.2, when the owner has corrected. If that is you, correct it now |
+| CHECKS_FAILED | To the owner: the error. If the line only says that the branch has moved, send nothing and do step 2 again | Task 1.2, when the owner has corrected. If that is you, correct it now |
 | REFUSED | To the user: GitLab's cause. If the state is unknown, say that the request may exist | Stop |
 
 Result: CREATED, and the user has the link.
@@ -97,7 +97,7 @@ Result: CREATED, and the user has the link.
 | BLOCKED | The cause, and whether the change or GitLab seems at fault | Step 1. If the change is at fault, its owner corrects it with task 1.2 and GitLab checks again. If the user says "retry", do task 2.4 while the watch goes on |
 | UNREACHABLE | GitLab does not answer | Step 1 |
 | CLOSED | The request was closed without a merge | Stop. Do not clean: nothing was merged |
-| MERGED | One line: the change is merged | Task 3.1. If the line says that the target branch does NOT hold the commit, say so and stop |
+| MERGED | One line: the change is merged | Task 3.1. If the line says that the target branch does NOT hold the commit, or that there is no merge commit, say so and stop |
 
 Result: the request is merged or closed, and the user knows.
 
@@ -121,6 +121,7 @@ Result: the user knows how the job ended.
 
 - The files that the merge changed are listed above the MERGED line.
 - Keep only the jobs of `runs` that these files need. The order is: the jobs that a deploy has in its `needs`, the deploy, then the job that follows it.
+- When the change touches a bundle and another bundle that reads its tables, deploy and run the first one before the second, even if `needs` does not say so.
 
 1. Read the pipeline file with `git show origin/<target>:.gitlab-ci.yml`. Your work tree can be older than the merge.
 2. Read `runs` with `git show origin/<target>:.claude/gitlab-flow.json`.

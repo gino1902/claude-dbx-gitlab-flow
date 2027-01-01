@@ -262,12 +262,14 @@ def same_repo(url):
     return (parts.hostname or "", (path[:-4] if path.endswith(".git") else path).lower())
 
 
+def this_repo():
+    return same_repo(must("git", "remote", "get-url", "origin").strip())
+
+
 def git_folders(profile):
-    """Every Git folder under /Users that the user can list, and those of this repo."""
-    folders = must_json("databricks", "repos", "list", "--path-prefix", "/Users",
-                        "-p", profile, "-o", "json") or []
-    origin = same_repo(must("git", "remote", "get-url", "origin").strip())
-    return folders, [f for f in folders if same_repo(f.get("url", "")) == origin]
+    """Every Git folder under /Users that the user can list, of any repo."""
+    return must_json("databricks", "repos", "list", "--path-prefix", "/Users",
+                     "-p", profile, "-o", "json") or []
 
 
 # --- branch ---------------------------------------------------------------------------------------
@@ -293,7 +295,9 @@ def cmd_branch(args):
 
 def place_folder(name, profile, start, origin):
     user = must_json("databricks", "current-user", "me", "-p", profile, "-o", "json")["userName"]
-    mine = [f for f in git_folders(profile)[1] if f["path"].startswith("/Users/%s/" % user)]
+    repo = this_repo()
+    mine = [f for f in git_folders(profile)
+            if f["path"].startswith("/Users/%s/" % user) and same_repo(f.get("url", "")) == repo]
     if len(mine) != 1:
         raise CallError("%d Git folders of this repo under /Users/%s, one is needed%s"
                         % (len(mine), user, "".join(": " + f["path"] for f in mine)))
@@ -328,13 +332,13 @@ def place_folder(name, profile, start, origin):
             raise CallError("the Git folder may be on %s, its state could not be read: %s" % (name, error))
         if now != (name, start):
             raise CallError("the Git folder is not on the new branch: %s" % reason)
-    except (CallError, SystemExit) as error:
+    except BaseException as error:  # a stopped command deletes the branch too
         try:
             delete_remote(name, start)
             after = "the remote branch %s, just created, is deleted" % name
         except CallError as second:
             after = "the remote branch %s, just created, could not be deleted: %s" % (name, second)
-        if isinstance(error, SystemExit):
+        if not isinstance(error, CallError):
             raise
         raise CallError("%s. %s" % (error, after))
     raise Outcome("PLACED", "%s in the Git folder %s, %s. The folder has left %s"
@@ -388,7 +392,6 @@ class PushedBranch:
     def __exit__(self, *_):
         call("git", "worktree", "remove", "--force", self.path)
         shutil.rmtree(self.temp, ignore_errors=True)
-        call("git", "worktree", "prune")
 
     def run(self, label, command):
         """Runs a command of the settings in the worktree. A failure is a CallError."""
@@ -427,6 +430,9 @@ def cmd_mr(args):
                                            for word in pushed.settings["title_check"]])
     except CallError as error:
         raise Outcome("CHECKS_FAILED", "no merge request created: %s" % error)
+    if remote_head(args.branch) != pushed.sha:
+        raise Outcome("CHECKS_FAILED", "no merge request created: %s has moved since the checks on %s, "
+                      "run mr again" % (args.branch, pushed.sha[:12]))
 
     try:
         created = must("glab", "mr", "create", "--source-branch", args.branch,
@@ -483,7 +489,9 @@ def news(request, seen):
     if state == "closed":
         raise Outcome("CLOSED", "%s was closed without a merge" % name)
     if state == "merged":
-        target, sha = request["target_branch"], merge_commit(request)
+        target, sha = request["target_branch"], request.get("merge_commit_sha")
+        if not sha:
+            raise Outcome("MERGED", "%s, but it has no merge commit, so its jobs cannot be found" % name)
         fetch(target)
         held = call("git", "merge-base", "--is-ancestor", sha, "origin/" + target).returncode == 0
         if not held:
@@ -501,9 +509,14 @@ def news(request, seen):
 
     pipeline = request.get("head_pipeline") or {}
     if pipeline.get("status") in ("running", "failed", "canceled"):
-        failed = [job for job in pipeline_jobs(pipeline["id"])
-                  if job["status"] == "failed" and not job["allow_failure"]
-                  and "job:%s" % job["id"] not in seen]
+        every = [job for job in pipeline_jobs(pipeline["id"])
+                 if job["status"] == "failed" and not job["allow_failure"]]
+        failed = [job for job in every if "job:%s" % job["id"] not in seen]
+        ended = "pipeline:%s" % pipeline["id"]
+        if not every and status == "ci_must_pass" and pipeline["status"] != "running" and ended not in seen:
+            tell("BLOCKED", "%s, the pipeline %s is %s with no failed job. %s" % (
+                name, pipeline["id"], pipeline["status"], pipeline.get("yaml_errors") or "Its page: %s"
+                % pipeline.get("web_url")), seen, [ended])
         if failed:
             tell("BLOCKED", "%s, failed: %s" % (
                 name, ", ".join("%s (job %s)" % (job["name"], job["id"]) for job in failed)),
@@ -515,10 +528,12 @@ def news(request, seen):
         url = request["web_url"]
         if not (request.get("user") or {}).get("can_merge"):
             page = "the page is not opened, because your login may not merge"
-        elif call("open", "-a", "Google Chrome", url).returncode:
-            page = "the page could not be opened in Chrome"
         else:
             page = "the page is open in Chrome"
+            try:
+                must("open", "-a", "Google Chrome", url)
+            except CallError:
+                page = "the page could not be opened in Chrome"
         tell("READY", "%s can be merged, %s: %s" % (name, page, url), seen, [ready])
 
 
@@ -615,12 +630,15 @@ class Run:
         if waiting:
             return waiting
 
-        status = job["status"]
+        status, deploy = job["status"], jobs.get(self.deploy)
+        counts = self.name == self.deploy or not deploy
         if status in ACTIVE:
-            self.report(follow(job))
+            job = follow(job)
+            if job["status"] != "success" or counts or self.after(job, deploy):
+                self.report(job)
+            return self.step()  # older than its deploy: every rule again, on the present state
         if status == "success":
-            deploy = jobs.get(self.deploy)
-            if self.name == self.deploy or not deploy or self.after(job, deploy):
+            if counts or self.after(job, deploy):
                 if not (self.retry and self.problem(job)):
                     self.report(job)
             self.start(job, "retry")  # a retry asked for, or a run older than its deploy
@@ -762,11 +780,12 @@ def cmd_clean(args):
             raise CallError("the %s branch is on %s, and !%s merged %s"
                             % (place, head[:12], request["iid"], sha[:12]))
 
-    every, ours = git_folders(settings["databricks_profile"])
-    if not every:
+    folders = git_folders(settings["databricks_profile"])
+    if not folders:
         raise CallError("Databricks lists no Git folder, so their branches are unknown")
-    for folder in ours:
-        if folder.get("branch") == branch:
+    path = this_repo()[1]
+    for folder in folders:  # on the path alone: one host can have several names, such as an SSH alias
+        if folder.get("branch") == branch and same_repo(folder.get("url", ""))[1] == path:
             raise CallError("the Git folder %s is on it" % folder["path"])
 
     trees = worktrees()
@@ -900,7 +919,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # A stopped command still removes its temporary worktree.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # A stopped command still removes its temporary worktree and the branch it has just pushed.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(143))
     sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
