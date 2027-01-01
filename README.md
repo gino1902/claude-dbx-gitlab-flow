@@ -27,18 +27,19 @@ On the laptop:
 
 ### Set up the project, once
 
-1. In a clone of your project, install the plugin:
+Do all of this on one branch, so that the new rules and the plugin reach your target branch together.
+
+1. Correct what your project already says about branches, merge requests, deploy jobs and cleanup, wherever it contradicts the plugin: decision records first, then `CLAUDE.md`, `AGENTS.md`, guides, skills, hooks and permission rules. Otherwise Claude gets two contradictory sets of instructions, and a hook or a permission rule can block the plugin.
+2. If Genie Code works in the project, copy the [text for Genie Code](#text-for-genie-code) into `AGENTS.md`.
+3. Create `.claude/gitlab-flow.json`, as described in [Settings file](#settings-file). The plugin does nothing without it.
+4. Install the plugin, which adds it to `.claude/settings.json`:
 
    ```sh
    claude plugin marketplace add gino1902/claude-dbx-gitlab-flow
    claude plugin install gitlab-flow@claude-dbx-gitlab-flow --scope project
    ```
 
-   This adds the plugin to `.claude/settings.json`.
-2. Create `.claude/gitlab-flow.json`, as described in [Settings file](#settings-file). The plugin does nothing without it.
-3. Look for what your project already says about branches and merge requests, in its hooks, its permission rules, `CLAUDE.md` and `AGENTS.md`. A rule that forbids Claude to create a merge request or to start a job also stops the plugin.
-4. If Genie Code works in the project, copy the [text for Genie Code](#text-for-genie-code) into `AGENTS.md`.
-5. Merge these changes into your target branch the way you do today. The plugin reads its settings from the branches on GitLab, so it cannot carry a change before they are there.
+5. Commit, then merge the branch the way you do today. The plugin reads its settings from the branches on GitLab, so it cannot carry a change before they are there.
 
 ### Set up each clone
 
