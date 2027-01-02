@@ -20,8 +20,11 @@ In Databricks:
 
 On the laptop:
 
-- macOS with Chrome, and Python 3.9 or later.
+- macOS, or Linux (WSL included, not tested yet). Windows without WSL is not supported.
+- Python 3.9 or later.
 - `git`, `glab` and `databricks`, signed in.
+
+On macOS with Chrome, the merge request page opens by itself when you can merge. Elsewhere, you get the link.
 
 ## Installation and first use
 
@@ -56,7 +59,7 @@ If the setup changed skills that have evals in Genie Code, run those evals again
 
 ### Carry a first change
 
-Ask Claude for a small change, for example: "Start a branch to correct the typo in the guide, and take it to the merge request." Claude creates the branch, commits, pushes, and gives you the link. When the page opens in Chrome, click Merge. Claude sees it, starts the jobs that the change needs, and cleans up.
+Ask Claude for a small change, for example: "Start a branch to correct the typo in the guide, and take it to the merge request." Claude creates the branch, commits, pushes, and gives you the link. When it says that the request can be merged, click Merge. Claude sees it, starts the jobs that the change needs, and cleans up.
 
 If the change is already pushed, say so: "feat/my-change is pushed, take it from there."
 
