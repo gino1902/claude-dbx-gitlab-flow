@@ -48,6 +48,11 @@ Do all of this on one branch, so that the new rules and the plugin reach your ta
 3. Check that you are signed in: `glab auth status`, then `databricks current-user me -p <your profile>`.
 4. Start a new Claude Code session in the clone. A session that was already open does not see the plugin.
 5. Ask Claude: "Run `gitlab-flow branch Bad_Name --worktree`". The answer must be `FAIL the name Bad_Name does not match branch_pattern`. It creates nothing, and shows that Claude finds the command and reads your settings. If your pattern accepts `Bad_Name`, use a name that it refuses.
+6. If you work with Genie Code, give it the new rules. Merging them does not change your Databricks Git folder:
+   - Ask Claude: "Put my Git folder on a new branch `<name>`". It starts from your target branch, so it holds the new `AGENTS.md`.
+   - Open new Genie Code chats. An open chat may still follow the old rules.
+
+If the setup changed skills that have evals in Genie Code, run those evals again after step 6.
 
 ### Carry a first change
 
